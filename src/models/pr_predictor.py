@@ -1,15 +1,11 @@
 """
 Phase 1 worked example: predict next week's estimated 1RM from training history.
-
-This is intentionally over-commented — the point of Phase 1 is to internalize
-*why* each step exists, not just to call sklearn methods. Once this clicks,
-gut the comments and reuse the pattern for the plateau classifier (left as a
-TODO below) and later models.
 """
 
+import joblib
 import pandas as pd
 from pathlib import Path
-from sklearn.model_selection import train_test_split, cross_val_score
+from sklearn.model_selection import train_test_split, cross_val_score, TimeSeriesSplit
 from sklearn.ensemble import RandomForestRegressor
 from sklearn.linear_model import LinearRegression
 from sklearn.metrics import mean_absolute_error, r2_score
@@ -18,6 +14,7 @@ from sklearn.compose import ColumnTransformer
 from sklearn.pipeline import Pipeline
 
 DATA_PATH = Path(__file__).resolve().parents[2] / "data" / "raw" / "workout_log.csv"
+MODEL_DIR = Path(__file__).resolve().parents[2] / "data" / "processed"
 
 FEATURES = [
     "lift",                      # categorical — needs encoding, see below
@@ -88,7 +85,8 @@ def main():
     # matters for time-series data (you shouldn't "predict the past" using
     # future info). Here we shuffle for simplicity since each row already
     # encodes recent history via the rolling/lag features — but this is
-    # exactly the kind of assumption worth questioning as you extend this.
+    # exactly the kind of assumption worth questioning, which is exactly
+    # what the shuffled-vs-time-respecting comparison below does.
     X_train, X_test, y_train, y_test = train_test_split(
         X, y, test_size=0.2, random_state=42
     )
@@ -134,18 +132,64 @@ def main():
     for name, importance in importances[:5]:
         print(f"  {name:30s} {importance:.3f}")
 
+    # Each lift's rows are already sorted by week (see generate_synthetic.py),
+    # and TimeSeriesSplit walks forward through time *within* that order —
+    # training only on earlier weeks, testing only on later ones. Fit fresh,
+    # unfitted pipelines for this so nothing leaks in from the shuffled run
+    # above.
+    print("\n--- Shuffled split vs time-respecting split ---")
+
+    shuffled_pipeline = build_pipeline(
+        RandomForestRegressor(n_estimators=200, random_state=42)
+    )
+    shuffled_scores = cross_val_score(
+        shuffled_pipeline, X, y, cv=5, scoring="neg_mean_absolute_error"
+    )
+    print(f"  Shuffled 5-fold CV MAE       : {-shuffled_scores.mean():.2f} kg "
+          f"(+/- {shuffled_scores.std():.2f})")
+
+    # TimeSeriesSplit needs data sorted by time — but sorting by ["lift",
+    # "week"] (lift first) is a trap: it groups all of one lift's 52 weeks
+    # together, then the next lift's 52 weeks, and so on. TimeSeriesSplit
+    # then walks forward through *index position*, not real calendar time,
+    # so an early fold trains only on "bench" rows and a later fold trains
+    # on "bench"+"deadlift" but tests on "squat" rows only — a category the
+    # one-hot encoder never saw during fit. That throws a hard error, not a
+    # silent wrong answer, which is arguably the better failure mode: it
+    # forces you to notice the sort was wrong instead of quietly training
+    # a broken model. Sorting by ["week", "lift"] instead keeps every fold's
+    # training and test windows containing all three lifts, so the encoder
+    # always sees every category, and time order is still respected across
+    # each lift's own progression.
+    df_sorted = df.sort_values(["week", "lift"]).reset_index(drop=True)
+    X_sorted = df_sorted[FEATURES]
+    y_sorted = df_sorted[TARGET]
+
+    time_pipeline = build_pipeline(
+        RandomForestRegressor(n_estimators=200, random_state=42)
+    )
+    tscv = TimeSeriesSplit(n_splits=5)
+    time_scores = cross_val_score(
+        time_pipeline, X_sorted, y_sorted, cv=tscv, scoring="neg_mean_absolute_error"
+    )
+    print(f"  Time-respecting 5-fold CV MAE: {-time_scores.mean():.2f} kg "
+          f"(+/- {time_scores.std():.2f})")
+    print("  If the time-respecting MAE is noticeably worse, the shuffled "
+          "score was optimistic — the model was quietly benefiting from "
+          "seeing rows adjacent in time to the ones it was tested on, even "
+          "though no single row directly leaks its own target.")
+
+    # --- Persist the pipeline for Phase 2 --------------------------------
+    # Phase 2's LangChain agent needs to call a trained model without
+    # retraining on every request. Save the pipeline trained on the full
+    # shuffled split above (X_train/y_train) — joblib serializes both the
+    # preprocessing step and the fitted model together, so loading it later
+    # is one line: `joblib.load(path)`.
+    MODEL_DIR.mkdir(parents=True, exist_ok=True)
+    out_path = MODEL_DIR / "pr_predictor.joblib"
+    joblib.dump(forest_pipeline, out_path)
+    print(f"\nSaved trained pipeline to {out_path}")
+
 
 if __name__ == "__main__":
     main()
-
-# TODO (Phase 1 continued, for you to build):
-# - plateau_classifier.py: classify `plateau_risk_next_period` using
-#   LogisticRegression and RandomForestClassifier. Use precision/recall/
-#   confusion matrix instead of MAE/R^2 — think about which error type
-#   (false plateau alarm vs missed plateau) matters more here, similar to
-#   the precision-focused eval harness you built for OptiComm.
-# - Try time-respecting splits (shuffle=False, or sklearn's TimeSeriesSplit)
-#   and see if performance estimates change. This is a real gotcha with
-#   sequential data.
-# - Save the trained pipeline with joblib so Phase 2 can load it without
-#   retraining every time.
