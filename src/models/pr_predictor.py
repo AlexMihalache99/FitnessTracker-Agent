@@ -5,7 +5,7 @@ Phase 1 worked example: predict next week's estimated 1RM from training history.
 import joblib
 import pandas as pd
 from pathlib import Path
-from sklearn.model_selection import train_test_split, cross_val_score, TimeSeriesSplit
+from sklearn.model_selection import train_test_split, cross_val_score, TimeSeriesSplit, KFold
 from sklearn.ensemble import RandomForestRegressor
 from sklearn.linear_model import LinearRegression
 from sklearn.metrics import mean_absolute_error, r2_score
@@ -17,7 +17,7 @@ DATA_PATH = Path(__file__).resolve().parents[2] / "data" / "raw" / "workout_log.
 MODEL_DIR = Path(__file__).resolve().parents[2] / "data" / "processed"
 
 FEATURES = [
-    "lift",                      # categorical — needs encoding, see below
+    "lift",                     
     "week",
     "estimated_1rm_kg",
     "rolling_avg_1rm_3wk",
@@ -132,35 +132,39 @@ def main():
     for name, importance in importances[:5]:
         print(f"  {name:30s} {importance:.3f}")
 
-    # Each lift's rows are already sorted by week (see generate_synthetic.py),
-    # and TimeSeriesSplit walks forward through time *within* that order —
-    # training only on earlier weeks, testing only on later ones. Fit fresh,
-    # unfitted pipelines for this so nothing leaks in from the shuffled run
-    # above.
-    print("\n--- Shuffled split vs time-respecting split ---")
+    # --- Three-way CV comparison: naive KFold vs true shuffle vs time-respecting ---
+    # Three variants below isolate what's actually happening:
+    #   1. Naive KFold (no shuffle) on category-sorted data — the buggy
+    #      baseline. Suffers from the per-category coverage gap described
+    #      above.
+    #   2. True shuffled KFold — a real random shuffle across all rows,
+    #      which breaks up those category-range gaps but does let each fold
+    #      "peek" at rows adjacent in time to its own test rows.
+    #   3. TimeSeriesSplit, correctly sorted by ["week", "lift"] — respects
+    #      time order and keeps every category represented in every fold.
+    print("\n--- Three-way CV comparison ---")
 
-    shuffled_pipeline = build_pipeline(
+    naive_pipeline = build_pipeline(
         RandomForestRegressor(n_estimators=200, random_state=42)
     )
-    shuffled_scores = cross_val_score(
-        shuffled_pipeline, X, y, cv=5, scoring="neg_mean_absolute_error"
+    naive_scores = cross_val_score(
+        naive_pipeline, X, y, cv=KFold(n_splits=5, shuffle=False),
+        scoring="neg_mean_absolute_error",
     )
-    print(f"  Shuffled 5-fold CV MAE       : {-shuffled_scores.mean():.2f} kg "
-          f"(+/- {shuffled_scores.std():.2f})")
+    print(f"  1. Naive KFold (no shuffle, category-blocked): "
+          f"{-naive_scores.mean():.2f} kg (+/- {naive_scores.std():.2f})")
 
-    # TimeSeriesSplit needs data sorted by time — but sorting by ["lift",
-    # "week"] (lift first) is a trap: it groups all of one lift's 52 weeks
-    # together, then the next lift's 52 weeks, and so on. TimeSeriesSplit
-    # then walks forward through *index position*, not real calendar time,
-    # so an early fold trains only on "bench" rows and a later fold trains
-    # on "bench"+"deadlift" but tests on "squat" rows only — a category the
-    # one-hot encoder never saw during fit. That throws a hard error, not a
-    # silent wrong answer, which is arguably the better failure mode: it
-    # forces you to notice the sort was wrong instead of quietly training
-    # a broken model. Sorting by ["week", "lift"] instead keeps every fold's
-    # training and test windows containing all three lifts, so the encoder
-    # always sees every category, and time order is still respected across
-    # each lift's own progression.
+    true_shuffle_pipeline = build_pipeline(
+        RandomForestRegressor(n_estimators=200, random_state=42)
+    )
+    true_shuffle_scores = cross_val_score(
+        true_shuffle_pipeline, X, y,
+        cv=KFold(n_splits=5, shuffle=True, random_state=42),
+        scoring="neg_mean_absolute_error",
+    )
+    print(f"  2. True shuffled KFold                       : "
+          f"{-true_shuffle_scores.mean():.2f} kg (+/- {true_shuffle_scores.std():.2f})")
+
     df_sorted = df.sort_values(["week", "lift"]).reset_index(drop=True)
     X_sorted = df_sorted[FEATURES]
     y_sorted = df_sorted[TARGET]
@@ -172,17 +176,21 @@ def main():
     time_scores = cross_val_score(
         time_pipeline, X_sorted, y_sorted, cv=tscv, scoring="neg_mean_absolute_error"
     )
-    print(f"  Time-respecting 5-fold CV MAE: {-time_scores.mean():.2f} kg "
-          f"(+/- {time_scores.std():.2f})")
-    print("  If the time-respecting MAE is noticeably worse, the shuffled "
-          "score was optimistic — the model was quietly benefiting from "
-          "seeing rows adjacent in time to the ones it was tested on, even "
-          "though no single row directly leaks its own target.")
+    print(f"  3. Time-respecting TimeSeriesSplit            : "
+          f"{-time_scores.mean():.2f} kg (+/- {time_scores.std():.2f})")
+
+    print("\n  Read this by comparing 1 vs 2, then 2 vs 3:")
+    print("  1 vs 2: if true shuffling scores much better than naive KFold, "
+          "the category-range coverage gap was the dominant problem, not "
+          "time leakage.")
+    print("  2 vs 3: if true shuffling still scores worse than the "
+          "time-respecting split, some genuine future-peeking benefit "
+          "remains on top of the coverage-gap issue.")
 
     # --- Persist the pipeline for Phase 2 --------------------------------
     # Phase 2's LangChain agent needs to call a trained model without
-    # retraining on every request. Save the pipeline trained on the full
-    # shuffled split above (X_train/y_train) — joblib serializes both the
+    # retraining on every request. Save the pipeline trained on the
+    # train/test split above (X_train/y_train) — joblib serializes both the
     # preprocessing step and the fitted model together, so loading it later
     # is one line: `joblib.load(path)`.
     MODEL_DIR.mkdir(parents=True, exist_ok=True)
