@@ -1,0 +1,26 @@
+# Phase 1 — classic ML
+pandas>=2.2
+numpy>=1.26
+scikit-learn>=1.4
+matplotlib>=3.8
+jupyter>=1.0
+
+# Phase 2 — LangChain
+langchain>=0.2
+langchain-anthropic>=0.1
+langchain-community>=0.2
+
+# Phase 3 — RAG
+chromadb>=0.5
+sentence-transformers>=3.0
+
+# Phase 4 — LangGraph
+langgraph>=0.1
+
+# Phase 5 — productionize
+fastapi>=0.111
+uvicorn>=0.30
+pydantic>=2.7
+
+# shared
+python-dotenv>=1.0
