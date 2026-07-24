@@ -4,6 +4,7 @@ numpy>=1.26
 scikit-learn>=1.4
 matplotlib>=3.8
 jupyter>=1.0
+joblib>=1.4
 
 # Phase 2 — LangChain
 langchain>=0.2

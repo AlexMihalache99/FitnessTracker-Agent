@@ -11,7 +11,7 @@ exports from your own workout tracker / Eat & Track.
 ## Roadmap
 
 - [x] **Phase 0** — Project scaffold (this)
-- [ ] **Phase 1** — Classic ML fundamentals
+- [x] **Phase 1** — Classic ML fundamentals
   - Synthetic data generator for workouts + nutrition
   - PR prediction (regression) with scikit-learn
   - Plateau/overtraining risk classifier
