@@ -12,12 +12,13 @@ from sklearn.metrics import mean_absolute_error, r2_score
 from sklearn.preprocessing import OneHotEncoder
 from sklearn.compose import ColumnTransformer
 from sklearn.pipeline import Pipeline
+from src.models.cv_utils import time_series_cv_with_burn_in
 
 DATA_PATH = Path(__file__).resolve().parents[2] / "data" / "raw" / "workout_log.csv"
 MODEL_DIR = Path(__file__).resolve().parents[2] / "data" / "processed"
 
 FEATURES = [
-    "lift",                     
+    "lift",                      # categorical — needs encoding, see below
     "week",
     "estimated_1rm_kg",
     "rolling_avg_1rm_3wk",
@@ -35,7 +36,6 @@ def load_data() -> pd.DataFrame:
             f"{DATA_PATH} not found. Run `python -m src.data.generate_synthetic` first."
         )
     df = pd.read_csv(DATA_PATH)
-    # The last week per lift has no "next week" to predict — drop those rows.
     df = df.dropna(subset=[TARGET])
     return df
 
@@ -169,15 +169,25 @@ def main():
     X_sorted = df_sorted[FEATURES]
     y_sorted = df_sorted[TARGET]
 
-    time_pipeline = build_pipeline(
-        RandomForestRegressor(n_estimators=200, random_state=42)
+    def score_fold(pipeline, X_test, y_test):
+        preds = pipeline.predict(X_test)
+        return {
+            "MAE": mean_absolute_error(y_test, preds),
+            "R2": r2_score(y_test, preds),
+        }
+
+    def build_forest():
+        return build_pipeline(RandomForestRegressor(n_estimators=200, random_state=42))
+
+    # Same burn-in reasoning as plateau_classifier.py: TimeSeriesSplit's
+    # earliest folds train on a small slice of the expanding window, which
+    # can make per-fold metrics unreliable, especially on a smaller dataset."
+    print("  3. Time-respecting TimeSeriesSplit (with burn-in guard):")
+    time_avg, _, _ = time_series_cv_with_burn_in(
+        build_forest, X_sorted, y_sorted, score_fold,
+        n_splits=5, min_train_fraction=0.3,
     )
-    tscv = TimeSeriesSplit(n_splits=5)
-    time_scores = cross_val_score(
-        time_pipeline, X_sorted, y_sorted, cv=tscv, scoring="neg_mean_absolute_error"
-    )
-    print(f"  3. Time-respecting TimeSeriesSplit            : "
-          f"{-time_scores.mean():.2f} kg (+/- {time_scores.std():.2f})")
+    print(f"     -> MAE={time_avg['MAE']:.2f} kg  R2={time_avg['R2']:.3f}")
 
     print("\n  Read this by comparing 1 vs 2, then 2 vs 3:")
     print("  1 vs 2: if true shuffling scores much better than naive KFold, "
