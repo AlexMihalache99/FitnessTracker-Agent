@@ -13,7 +13,7 @@ import numpy as np
 import pandas as pd
 from pathlib import Path
 
-RNG = np.random.default_rng(seed=42)
+DEFAULT_SEED = 42
 
 LIFTS = {
     # lift: (starting_1rm_kg, weekly_progress_kg, plateau_probability)
@@ -23,11 +23,22 @@ LIFTS = {
 }
 
 SESSIONS_PER_WEEK = 3  # roughly one session per lift per week, rotating
-WEEKS = 52  # a full year of training
+WEEKS = 156  # three years of training
+
+# Why 3 years and not 1: TimeSeriesSplit's earliest folds train on only a
+# fraction of the data (expanding window). With only 52 weeks (~150 rows
+# total), the very first fold trained on ~26 rows — nowhere near enough for
+# a stable classifier, especially with class_weight="balanced" pushing hard
+# on a tiny minority class. That produced a degenerate "always predict
+# positive" model in early folds, which artificially inflated recall in a
+# way that had nothing to do with genuine time-respecting evaluation being
+# better. More history gives every fold, including the earliest, a large
+# enough training set to actually learn something. See
+# notebooks/03_cv_stability_check.py for the investigation that found this.
 
 
 def simulate_lift_history(lift: str, start_1rm: float, weekly_progress: float,
-                           plateau_prob: float, weeks: int) -> pd.DataFrame:
+                           plateau_prob: float, weeks: int, rng: np.random.Generator) -> pd.DataFrame:
     """Simulate one lift's progression over `weeks` weeks, one session/week."""
     rows = []
     true_1rm = start_1rm
@@ -39,32 +50,32 @@ def simulate_lift_history(lift: str, start_1rm: float, weekly_progress: float,
         # Plateaus: strength stalls or dips slightly for a few weeks
         if in_plateau:
             plateau_weeks_left -= 1
-            progress_this_week = RNG.normal(0, 0.15)
+            progress_this_week = rng.normal(0, 0.15)
             if plateau_weeks_left <= 0:
                 in_plateau = False
         else:
-            progress_this_week = weekly_progress + RNG.normal(0, 0.25)
-            if RNG.random() < plateau_prob:
+            progress_this_week = weekly_progress + rng.normal(0, 0.25)
+            if rng.random() < plateau_prob:
                 in_plateau = True
-                plateau_weeks_left = RNG.integers(2, 5)
+                plateau_weeks_left = rng.integers(2, 5)
 
         true_1rm += progress_this_week
         true_1rm = max(true_1rm, start_1rm * 0.9)  # floor, can't regress forever
 
         # Fatigue rises with training, decays a bit each week (recovery)
-        session_volume = RNG.uniform(0.7, 1.3)  # relative volume this session
+        session_volume = rng.uniform(0.7, 1.3)  # relative volume this session
         fatigue = min(1.0, fatigue * 0.85 + session_volume * 0.15)
 
         # Actual performance on the day is true 1RM minus a fatigue-driven
         # penalty and some day-to-day noise (sleep, stress, nutrition, etc.)
-        fatigue_penalty = fatigue * RNG.uniform(2.0, 6.0)
-        day_noise = RNG.normal(0, 1.5)
+        fatigue_penalty = fatigue * rng.uniform(2.0, 6.0)
+        day_noise = rng.normal(0, 1.5)
         estimated_1rm = true_1rm - fatigue_penalty + day_noise
 
         # What actually gets logged: sets/reps/weight for a top set
-        top_set_weight = round(estimated_1rm * RNG.uniform(0.85, 0.92), 1)
-        top_set_reps = RNG.integers(1, 5)
-        rpe = round(np.clip(RNG.normal(8.0 + fatigue * 1.5, 0.7), 5, 10), 1)
+        top_set_weight = round(estimated_1rm * rng.uniform(0.85, 0.92), 1)
+        top_set_reps = rng.integers(1, 5)
+        rpe = round(np.clip(rng.normal(8.0 + fatigue * 1.5, 0.7), 5, 10), 1)
 
         rows.append({
             "week": week,
@@ -80,11 +91,12 @@ def simulate_lift_history(lift: str, start_1rm: float, weekly_progress: float,
     return pd.DataFrame(rows)
 
 
-def generate_workout_log() -> pd.DataFrame:
+def generate_workout_log(seed: int = DEFAULT_SEED) -> pd.DataFrame:
+    rng = np.random.default_rng(seed=seed)
     dfs = []
     for lift, (start_1rm, weekly_progress, plateau_prob) in LIFTS.items():
         dfs.append(simulate_lift_history(lift, start_1rm, weekly_progress,
-                                          plateau_prob, WEEKS))
+                                          plateau_prob, WEEKS, rng))
     df = pd.concat(dfs, ignore_index=True)
     df = df.sort_values(["lift", "week"]).reset_index(drop=True)
     return df
@@ -123,7 +135,7 @@ def add_engineered_features(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def main():
-    df = generate_workout_log()
+    df = generate_workout_log(seed=DEFAULT_SEED)
     df = add_engineered_features(df)
 
     out_dir = Path(__file__).resolve().parents[2] / "data" / "raw"
